@@ -15,9 +15,9 @@ const PICKUP_RESPAWN_MS = 20000;
 const MAX_HIT = 200;              // daño máximo aceptado por impacto
 const START_HP = 100;
 const CLASSES = { cazador: 100, rey: 160, mago: 80, druida: 110, tirador: 85, monje: 115 };
-const GAMES = { ffa: { frag: 20 }, tdm: { frag: 30 }, ctf: { caps: 3 }, hub: {}, coop: {} };
+const GAMES = { ffa: { frag: 20 }, tdm: { frag: 30 }, ctf: { caps: 3 }, hub: {}, coop: {}, groove: {} };
 const HUB_MAX = 24;
-const MAPS_BY_GAME = { ffa: [4, 6], tdm: [6, 4], ctf: [5], hub: [7], coop: [0, 1, 2, 3] };
+const MAPS_BY_GAME = { ffa: [4, 6], tdm: [6, 4], ctf: [5], hub: [7], coop: [0, 1, 2, 3], groove: [0, 1, 2, 3] };
 // bases de las banderas por mapa (coordenadas del mapa del cliente)
 const FLAGBASE = { 5: { r: [3.5, 13.5], b: [36.5, 13.5] }, 6: { r: [3.5, 20.5], b: [36.5, 20.5] }, 4: { r: [3.5, 18.5], b: [33.5, 18.5] } };
 const FLAG_RETURN_MS = 25000;
@@ -44,7 +44,7 @@ function findPublicRoom(game) {
   return best || newRoom(true, game);
 }
 function publicInfo(p) { return { id: p.id, name: p.name, col: p.col, av: p.av, title: p.title || '', cls: p.cls, team: p.team, k: p.k, d: p.d, cap: p.cap || 0, dmg: Math.round(p.dmgDone || 0), hp: p.hp, maxhp: p.maxhp, alive: p.alive, x: p.x, y: p.y, a: p.a, w: p.w }; }
-function roomMax(r) { return r.game === 'hub' ? HUB_MAX : r.game === 'coop' ? 2 : MAX_PLAYERS; }
+function roomMax(r) { return r.game === 'hub' || r.game === 'groove' ? HUB_MAX : r.game === 'coop' ? 2 : MAX_PLAYERS; }
 function teamOf(room) { let r = 0, b = 0; for (const o of room.players.values()) { if (o.team === 'r') r++; else if (o.team === 'b') b++; } return r <= b ? 'r' : 'b'; }
 function flagsMsg(room) { return { t: 'flags', flags: room.flags, score: room.score }; }
 function send(p, msg) { if (p.sock && !p.sock.destroyed) wsSend(p.sock, JSON.stringify(msg)); }
@@ -65,7 +65,7 @@ function joinRoom(p, m) {
   p.col = /^#[0-9a-fA-F]{6}$/.test(m.col || '') ? m.col : '#fbbf24';
   p.av = num(m.av, 0, 30) | 0;
   p.title = clean(m.title, 24);
-  p.cls = CLASSES[m.cls] ? m.cls : 'cazador'; p.maxhp = CLASSES[p.cls]; p.team = room.game === 'ffa' || room.game === 'hub' || room.game === 'coop' ? '' : teamOf(room); p.cap = 0; p.dmgDone = 0;
+  p.cls = CLASSES[m.cls] ? m.cls : 'cazador'; p.maxhp = CLASSES[p.cls]; p.team = room.game === 'ffa' || room.game === 'hub' || room.game === 'coop' || room.game === 'groove' ? '' : teamOf(room); p.cap = 0; p.dmgDone = 0;
   p.room = room; p.hp = p.maxhp; p.alive = true; p.k = 0; p.d = 0; p.x = 0; p.y = 0; p.a = 0; p.w = 2;
   p.host = room.players.size === 0; room.players.set(p.id, p);
   const picks = Object.keys(room.picks).filter(i => room.picks[i] > Date.now()).map(Number);
@@ -89,8 +89,8 @@ function handle(p, raw) {
   if (m.t === 'join') { if (p.room) leaveRoom(p); return joinRoom(p, m); }
   if (m.t === 'ping') return send(p, { t: 'pong', c: m.c });
   const room = p.room; if (!room) return;
-  if (m.t === 'co') { if (room.game !== 'coop') return; const d = JSON.stringify(m.d || null); if (d.length > 24000) return; broadcast(room, { t: 'co', id: p.id, d: m.d }, p.id); return; }
-  if (room.game === 'coop' && m.t !== 'chat') return;
+  if (m.t === 'co') { if (room.game !== 'coop' && room.game !== 'groove') return; const d = JSON.stringify(m.d || null); if (d.length > 24000) return; broadcast(room, { t: 'co', id: p.id, d: m.d }, p.id); return; }
+  if ((room.game === 'coop' || room.game === 'groove') && m.t !== 'chat') return;
   if (room.game === 'hub' && (m.t === 'hit' || m.t === 'hazard' || m.t === 'flag' || m.t === 'abil' || m.t === 'drain')) return;
   switch (m.t) {
     case 'st': // posición, ángulo, arma, animación
@@ -197,7 +197,7 @@ const server = http.createServer((req, res) => {
   if (req.url === '/ping') { res.writeHead(200, { ...CORS, 'Content-Type': 'text/plain' }); return res.end('OK'); }
   let n = 0; for (const r of rooms.values()) n += r.players.size;
   res.writeHead(200, { ...CORS, 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ juego: 'PROTOVOID PvP', version: 4, salas: rooms.size, jugadores: n, publicas: [...rooms.values()].filter(r => r.pub).map(r => ({ codigo: r.code, modo: r.game, mapa: r.map, jugadores: r.players.size })) }));
+  res.end(JSON.stringify({ juego: 'PROTOVOID PvP', version: 5, salas: rooms.size, jugadores: n, publicas: [...rooms.values()].filter(r => r.pub).map(r => ({ codigo: r.code, modo: r.game, mapa: r.map, jugadores: r.players.size })) }));
 });
 
 server.on('upgrade', (req, sock) => {
