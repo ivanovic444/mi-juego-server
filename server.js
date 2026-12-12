@@ -1,5 +1,5 @@
 /* ==========================================================================
-   PROTOVOID · Servidor PvP en tiempo real (salas de hasta 10 jugadores)
+   PROTOVOID · Servidor PvP en tiempo real v2 (clases, 5 contra 5, captura la bandera)
    Node.js puro, sin dependencias: HTTP + WebSocket (RFC 6455) propio.
    Rutas:  GET /ping  -> OK   ·   GET /  -> estado   ·   WebSocket en /ws
    ========================================================================== */
@@ -14,6 +14,12 @@ const RESPAWN_MS = 3000;
 const PICKUP_RESPAWN_MS = 20000;
 const MAX_HIT = 200;              // daño máximo aceptado por impacto
 const START_HP = 100;
+const CLASSES = { cazador: 100, rey: 160, mago: 80, druida: 110, tirador: 85, monje: 115 };
+const GAMES = { ffa: { frag: 20 }, tdm: { frag: 30 }, ctf: { caps: 3 } };
+const MAPS_BY_GAME = { ffa: [4, 6], tdm: [6, 4], ctf: [5] };
+// bases de las banderas por mapa (coordenadas del mapa del cliente)
+const FLAGBASE = { 5: { r: [3.5, 13.5], b: [36.5, 13.5] }, 6: { r: [3.5, 20.5], b: [36.5, 20.5] }, 4: { r: [3.5, 18.5], b: [33.5, 18.5] } };
+const FLAG_RETURN_MS = 25000;
 
 /* ------------------------------ salas ------------------------------ */
 const rooms = new Map();          // código -> sala
@@ -24,16 +30,21 @@ function makeCode() {
   let c; do { c = ''; for (let i = 0; i < 4; i++) c += A[Math.floor(Math.random() * A.length)]; } while (rooms.has(c));
   return c;
 }
-function newRoom(isPublic) {
-  const r = { code: makeCode(), pub: isPublic, players: new Map(), picks: {}, created: Date.now(), over: false };
+function newRoom(isPublic, game, map) {
+  game = GAMES[game] ? game : 'ffa'; const maps = MAPS_BY_GAME[game]; map = maps.includes(map) ? map : maps[Math.floor(Math.random() * maps.length)];
+  const r = { code: makeCode(), pub: isPublic, game, map, players: new Map(), picks: {}, created: Date.now(), over: false, score: { r: 0, b: 0 }, flags: null };
+  if (game === 'ctf') resetFlags(r);
   rooms.set(r.code, r); return r;
 }
-function findPublicRoom() {
-  let best = null;
-  for (const r of rooms.values()) if (r.pub && !r.over && r.players.size < MAX_PLAYERS && (!best || r.players.size > best.players.size)) best = r;
-  return best || newRoom(true);
+function resetFlags(r) { const fb = FLAGBASE[r.map] || FLAGBASE[5]; r.flags = { r: { st: 'base', x: fb.r[0], y: fb.r[1], by: 0, t: 0 }, b: { st: 'base', x: fb.b[0], y: fb.b[1], by: 0, t: 0 } }; }
+function findPublicRoom(game) {
+  let best = null; game = GAMES[game] ? game : 'ffa';
+  for (const r of rooms.values()) if (r.pub && r.game === game && !r.over && r.players.size < MAX_PLAYERS && (!best || r.players.size > best.players.size)) best = r;
+  return best || newRoom(true, game);
 }
-function publicInfo(p) { return { id: p.id, name: p.name, col: p.col, av: p.av, k: p.k, d: p.d, hp: p.hp, alive: p.alive, x: p.x, y: p.y, a: p.a, w: p.w }; }
+function publicInfo(p) { return { id: p.id, name: p.name, col: p.col, av: p.av, cls: p.cls, team: p.team, k: p.k, d: p.d, cap: p.cap || 0, dmg: Math.round(p.dmgDone || 0), hp: p.hp, maxhp: p.maxhp, alive: p.alive, x: p.x, y: p.y, a: p.a, w: p.w }; }
+function teamOf(room) { let r = 0, b = 0; for (const o of room.players.values()) { if (o.team === 'r') r++; else if (o.team === 'b') b++; } return r <= b ? 'r' : 'b'; }
+function flagsMsg(room) { return { t: 'flags', flags: room.flags, score: room.score }; }
 function send(p, msg) { if (p.sock && !p.sock.destroyed) wsSend(p.sock, JSON.stringify(msg)); }
 function broadcast(room, msg, exceptId) { const s = JSON.stringify(msg); for (const p of room.players.values()) if (p.id !== exceptId && p.sock && !p.sock.destroyed) wsSend(p.sock, s); }
 
@@ -42,24 +53,25 @@ function num(v, lo, hi) { v = Number(v); return Number.isFinite(v) ? Math.min(hi
 
 function joinRoom(p, m) {
   let room = null;
-  if (m.mode === 'create') room = newRoom(false);
+  if (m.mode === 'create') room = newRoom(false, m.game, num(m.map, 0, 20) | 0);
   else if (m.mode === 'code') {
     room = rooms.get(clean(m.code, 4).toUpperCase());
     if (!room) return send(p, { t: 'err', msg: 'No existe una sala con ese código.' });
     if (room.players.size >= MAX_PLAYERS) return send(p, { t: 'err', msg: 'Esa sala está llena (10/10).' });
-  } else room = findPublicRoom();
+  } else room = findPublicRoom(m.game);
   p.name = clean(m.name, 14) || 'CAZADOR';
   p.col = /^#[0-9a-fA-F]{6}$/.test(m.col || '') ? m.col : '#fbbf24';
   p.av = num(m.av, 0, 30) | 0;
-  p.room = room; p.hp = START_HP; p.alive = true; p.k = 0; p.d = 0; p.x = 0; p.y = 0; p.a = 0; p.w = 2;
+  p.cls = CLASSES[m.cls] ? m.cls : 'cazador'; p.maxhp = CLASSES[p.cls]; p.team = room.game === 'ffa' ? '' : teamOf(room); p.cap = 0; p.dmgDone = 0;
+  p.room = room; p.hp = p.maxhp; p.alive = true; p.k = 0; p.d = 0; p.x = 0; p.y = 0; p.a = 0; p.w = 2;
   room.players.set(p.id, p);
   const picks = Object.keys(room.picks).filter(i => room.picks[i] > Date.now()).map(Number);
-  send(p, { t: 'welcome', id: p.id, code: room.code, pub: room.pub, max: MAX_PLAYERS, frag: FRAG_LIMIT, players: [...room.players.values()].filter(o => o.id !== p.id).map(publicInfo), taken: picks });
+  send(p, { t: 'welcome', id: p.id, code: room.code, pub: room.pub, game: room.game, map: room.map, team: p.team, cls: p.cls, maxhp: p.maxhp, score: room.score, flags: room.flags, max: MAX_PLAYERS, frag: (GAMES[room.game].frag || 0), caps: (GAMES[room.game].caps || 0), players: [...room.players.values()].filter(o => o.id !== p.id).map(publicInfo), taken: picks });
   broadcast(room, { t: 'join', p: publicInfo(p) }, p.id);
   log(`${p.name} entró a ${room.code} (${room.players.size}/${MAX_PLAYERS})`);
 }
 function leaveRoom(p) {
-  const room = p.room; if (!room) return; room.players.delete(p.id); p.room = null;
+  const room = p.room; if (!room) return; dropFlag(room, p); room.players.delete(p.id); p.room = null;
   broadcast(room, { t: 'leave', id: p.id });
   if (!room.players.size) rooms.delete(room.code);
   log(`${p.name} salió de ${room.code}`);
@@ -78,6 +90,7 @@ function handle(p, raw) {
     case 'st': // posición, ángulo, arma, animación
       if (!p.alive) return;
       p.x = num(m.x, 0, 200); p.y = num(m.y, 0, 200); p.a = num(m.a, -100, 100); p.w = num(m.w, 0, 20) | 0;
+      if (room.flags) for (const f of ['r', 'b']) { const F = room.flags[f]; if (F.st === 'carried' && F.by === p.id) { F.x = p.x; F.y = p.y; } }
       broadcast(room, { t: 'st', id: p.id, x: p.x, y: p.y, a: p.a, z: num(m.z, -2, 3), w: p.w, mv: m.mv ? 1 : 0, ar: num(m.ar, 0, 200) | 0 }, p.id);
       break;
     case 'fire':
@@ -86,9 +99,12 @@ function handle(p, raw) {
       break;
     case 'hit': { // el que dispara avisa del impacto; el servidor aplica la vida
       const v = room.players.get(m.id | 0); if (!v || !v.alive || !p.alive || v === p || room.over) return;
+      if (room.game !== 'ffa' && v.team === p.team) return; // sin fuego amigo
       let dmg = num(m.dmg, 0, MAX_HIT); const ar = num(m.ar, 0, 200);
       if (ar > 0) dmg = dmg * .6; // la armadura de la víctima absorbe parte (el cliente lleva la cuenta fina)
-      v.hp -= dmg; v.lastBy = p.id;
+      if ((v.shieldUntil || 0) > now) dmg *= .3;
+      if ((p.invUntil || 0) > now) p.invUntil = 0;
+      v.hp -= dmg; v.lastBy = p.id; p.dmgDone = (p.dmgDone || 0) + dmg;
       broadcast(room, { t: 'dmg', id: v.id, hp: Math.max(0, Math.round(v.hp)), by: p.id, w: num(m.w, 0, 20) | 0 });
       if (v.hp <= 0) kill(room, v, p, num(m.w, 0, 20) | 0);
       break;
@@ -108,31 +124,61 @@ function handle(p, raw) {
     }
     case 'heal': { // botiquín recogido: el servidor sube la vida (máx. 100, y no más de 60 cada 2 s)
       if (!p.alive || room.over) return; const want = num(m.hp, 0, 100);
-      if (now - (p.healAt || 0) < 2000 || want <= p.hp) return; p.healAt = now; p.hp = Math.min(want, p.hp + 60, 100);
+      if (now - (p.healAt || 0) < 2000 || want <= p.hp) return; p.healAt = now; p.hp = Math.min(want, p.hp + 60, p.maxhp);
       broadcast(room, { t: 'dmg', id: p.id, hp: Math.round(p.hp), by: -1 }, p.id);
+      break;
+    }
+    case 'abil': { // habilidades de clase (Q)
+      if (!p.alive || room.over) return; const k = clean(m.k, 10); const cd = { dash: 5000, shield: 13000, blink: 6000, heal: 12000, inv: 15000, drain: 11000 }[k]; if (!cd) return;
+      if (now - (p.abilAt || 0) < cd - 300) return; p.abilAt = now;
+      if (k === 'shield') p.shieldUntil = now + 3000;
+      if (k === 'inv') p.invUntil = now + 4000;
+      if (k === 'heal') { p.hp = Math.min(p.maxhp, p.hp + 45); broadcast(room, { t: 'dmg', id: p.id, hp: Math.round(p.hp), by: -1 }); }
+      if (k === 'drain') { const v = room.players.get(m.id | 0); if (v && v.alive && v !== p && (room.game === 'ffa' || v.team !== p.team) && Math.hypot(v.x - p.x, v.y - p.y) < 8) { v.hp -= 28; v.lastBy = p.id; p.dmgDone += 28; p.hp = Math.min(p.maxhp, p.hp + 28); broadcast(room, { t: 'dmg', id: v.id, hp: Math.max(0, Math.round(v.hp)), by: p.id, w: 99 }); broadcast(room, { t: 'dmg', id: p.id, hp: Math.round(p.hp), by: -1 }); if (v.hp <= 0) kill(room, v, p, 99); } }
+      broadcast(room, { t: 'abil', id: p.id, k, x: num(m.x, 0, 200), y: num(m.y, 0, 200) });
+      break;
+    }
+    case 'flag': { // captura la bandera
+      if (room.game !== 'ctf' || !room.flags || !p.alive || room.over) return; const f = m.f === 'r' ? 'r' : 'b', F = room.flags[f];
+      if (Math.hypot(F.x - p.x, F.y - p.y) > 2.2 && F.st !== 'carried') return;
+      if (f !== p.team) { // bandera enemiga
+        if (F.st === 'carried') return; F.st = 'carried'; F.by = p.id; broadcast(room, { t: 'flagev', ev: 'take', f, by: p.id }); broadcast(room, flagsMsg(room));
+      } else { // la propia
+        if (F.st === 'dropped') { const fb = FLAGBASE[room.map] || FLAGBASE[5]; F.st = 'base'; F.x = fb[f][0]; F.y = fb[f][1]; F.by = 0; broadcast(room, { t: 'flagev', ev: 'return', f, by: p.id }); broadcast(room, flagsMsg(room)); }
+        else if (F.st === 'base') { const ef = f === 'r' ? 'b' : 'r', E = room.flags[ef]; if (E.st === 'carried' && E.by === p.id) { room.score[p.team]++; p.cap = (p.cap || 0) + 1; const fb = FLAGBASE[room.map] || FLAGBASE[5]; E.st = 'base'; E.x = fb[ef][0]; E.y = fb[ef][1]; E.by = 0;
+          broadcast(room, { t: 'flagev', ev: 'cap', f: ef, by: p.id, team: p.team }); broadcast(room, flagsMsg(room)); if (room.score[p.team] >= GAMES.ctf.caps) endRound(room, null, p.team); } }
+      }
       break;
     }
     case 'chat': broadcast(room, { t: 'chat', id: p.id, msg: clean(m.msg, 80) }); break;
   }
 }
+function dropFlag(room, p) {
+  if (!room.flags) return; for (const f of ['r', 'b']) { const F = room.flags[f]; if (F.st === 'carried' && F.by === p.id) { F.st = 'dropped'; F.by = 0; F.t = Date.now(); F.x = p.x; F.y = p.y; broadcast(room, { t: 'flagev', ev: 'drop', f, by: p.id }); broadcast(room, flagsMsg(room));
+    const tag = F.t; setTimeout(() => { if (!rooms.has(room.code) || !room.flags) return; const G = room.flags[f]; if (G.st === 'dropped' && G.t === tag) { const fb = FLAGBASE[room.map] || FLAGBASE[5]; G.st = 'base'; G.x = fb[f][0]; G.y = fb[f][1]; broadcast(room, { t: 'flagev', ev: 'return', f, by: 0 }); broadcast(room, flagsMsg(room)); } }, FLAG_RETURN_MS); } }
+}
 function kill(room, victim, killer, w) {
-  victim.alive = false; victim.hp = 0; victim.d++;
+  victim.alive = false; victim.hp = 0; victim.d++; dropFlag(room, victim);
   if (killer && killer !== victim) killer.k++; else if (victim.lastBy && room.players.get(victim.lastBy)) { const k2 = room.players.get(victim.lastBy); k2.k++; killer = k2; }
-  broadcast(room, { t: 'kill', victim: victim.id, killer: killer ? killer.id : 0, w, k: killer ? killer.k : 0, d: victim.d });
+  if (room.game === 'tdm' && killer && killer.team && killer !== victim) room.score[killer.team]++;
+  broadcast(room, { t: 'kill', victim: victim.id, killer: killer ? killer.id : 0, w, k: killer ? killer.k : 0, d: victim.d, score: room.score });
   setTimeout(() => {
     if (!room.players.has(victim.id) || room.over) return;
-    victim.hp = START_HP; victim.alive = true; victim.lastBy = 0;
-    broadcast(room, { t: 'respawn', id: victim.id, spawn: Math.floor(Math.random() * 1000) });
+    victim.hp = victim.maxhp; victim.alive = true; victim.lastBy = 0; victim.shieldUntil = 0;
+    broadcast(room, { t: 'respawn', id: victim.id, spawn: Math.floor(Math.random() * 1000), team: victim.team });
   }, RESPAWN_MS);
-  if (killer && killer.k >= FRAG_LIMIT && !room.over) {
-    room.over = true;
-    broadcast(room, { t: 'win', id: killer.id, name: killer.name, board: [...room.players.values()].map(publicInfo) });
-    setTimeout(() => { // nueva ronda
-      if (!rooms.has(room.code)) return; room.over = false; room.picks = {};
-      for (const p of room.players.values()) { p.k = 0; p.d = 0; p.hp = START_HP; p.alive = true; }
-      broadcast(room, { t: 'round', players: [...room.players.values()].map(publicInfo) });
-    }, 10000);
-  }
+  if (room.over) return;
+  if (room.game === 'ffa' && killer && killer.k >= GAMES.ffa.frag) endRound(room, killer, null);
+  if (room.game === 'tdm' && killer && killer.team && room.score[killer.team] >= GAMES.tdm.frag) endRound(room, null, killer.team);
+}
+function endRound(room, winner, team) {
+  room.over = true;
+  broadcast(room, { t: 'win', id: winner ? winner.id : 0, name: winner ? winner.name : (team === 'r' ? 'EQUIPO ROJO' : 'EQUIPO AZUL'), team: team || '', score: room.score, board: [...room.players.values()].map(publicInfo) });
+  setTimeout(() => { // nueva ronda
+    if (!rooms.has(room.code)) return; room.over = false; room.picks = {}; room.score = { r: 0, b: 0 }; if (room.game === 'ctf') resetFlags(room);
+    for (const p of room.players.values()) { p.k = 0; p.d = 0; p.cap = 0; p.dmgDone = 0; p.hp = p.maxhp; p.alive = true; }
+    broadcast(room, { t: 'round', players: [...room.players.values()].map(publicInfo), score: room.score, flags: room.flags });
+  }, 10000);
 }
 function log(s) { console.log(new Date().toISOString().slice(11, 19), s); }
 
@@ -143,7 +189,7 @@ const server = http.createServer((req, res) => {
   if (req.url === '/ping') { res.writeHead(200, { ...CORS, 'Content-Type': 'text/plain' }); return res.end('OK'); }
   let n = 0; for (const r of rooms.values()) n += r.players.size;
   res.writeHead(200, { ...CORS, 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ juego: 'PROTOVOID PvP', salas: rooms.size, jugadores: n, publicas: [...rooms.values()].filter(r => r.pub).map(r => ({ codigo: r.code, jugadores: r.players.size })) }));
+  res.end(JSON.stringify({ juego: 'PROTOVOID PvP', version: 2, salas: rooms.size, jugadores: n, publicas: [...rooms.values()].filter(r => r.pub).map(r => ({ codigo: r.code, modo: r.game, mapa: r.map, jugadores: r.players.size })) }));
 });
 
 server.on('upgrade', (req, sock) => {
