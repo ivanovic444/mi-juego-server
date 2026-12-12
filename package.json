@@ -1,0 +1,13 @@
+{
+  "name": "protovoid-pvp-server",
+  "version": "1.0.0",
+  "description": "Servidor PvP en tiempo real para PROTOVOID: The Witchfinder's Curse (salas de hasta 10 jugadores)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT"
+}

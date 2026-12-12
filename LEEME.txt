@@ -1,0 +1,19 @@
+SERVIDOR PVP DE PROTOVOID (hasta 10 jugadores por sala)
+
+No necesita instalar nada: es Node.js puro.
+
+1) GitHub: crea un repositorio público llamado mi-juego-server y sube server.js y package.json
+   (Add file -> Upload files, arrastra los dos archivos, Commit).
+2) Render: New -> Web Service -> conecta el repo -> Language: Node
+   Build command: (déjalo vacío o "npm install")   Start command: node server.js
+   Plan: Free -> Create Web Service. Copia la dirección que te da (https://algo.onrender.com).
+3) Firebase: Crear proyecto -> Realtime Database -> Crear base de datos (modo bloqueado)
+   -> pestaña Reglas: pega el contenido de reglas-firebase.json -> Publicar.
+   Copia la dirección de la base (https://xxxx-default-rtdb.firebaseio.com).
+4) Blogger -> Tema -> Editar HTML -> busca  PROTOVOID_PVP  y pega las dos direcciones:
+   window.PROTOVOID_PVP = { server: 'https://algo.onrender.com', firebase: 'https://xxxx-default-rtdb.firebaseio.com' };
+   Guardar.
+5) Opcional: UptimeRobot -> monitor HTTP a https://algo.onrender.com/ping cada 5-10 minutos
+   para que el servidor gratuito no se duerma.
+
+Comprobar: abre https://algo.onrender.com/ping  -> debe decir OK.

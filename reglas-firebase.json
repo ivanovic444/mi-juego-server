@@ -1,0 +1,13 @@
+{
+  "rules": {
+    "leaderboard": {
+      ".read": true,
+      ".indexOn": ["s"],
+      "$nombre": {
+        ".write": "!data.exists() || newData.child('s').val() > data.child('s').val()",
+        ".validate": "$nombre.length <= 14 && newData.hasChildren(['n', 's', 't']) && newData.child('n').isString() && newData.child('n').val().length <= 14 && newData.child('s').isNumber() && newData.child('s').val() >= 0 && newData.child('s').val() <= 500000 && newData.child('t').isNumber() && newData.child('t').val() <= now + 60000"
+      }
+    },
+    "$otro": { ".read": false, ".write": false }
+  }
+}
